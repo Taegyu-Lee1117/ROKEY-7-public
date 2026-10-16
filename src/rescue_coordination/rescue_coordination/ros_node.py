@@ -20,7 +20,8 @@ ROS packages are imported inside functions, so this module stays importable and
 - ``support_dispatch=AUTO`` (owner decision 2026-10-13, 1B·2B): once a target is CONFIRMED and its
   current revision PERSISTED, the SUPPORT gets one APPROACH_TARGET to ``approach_standoff_m`` from the
   target toward its current mission pose (``/rescue/robots/{SUPPORT}/pose``), facing the target, with no
-  operator approval. ``OPERATOR`` keeps DISPATCH_SUPPORT / MOVE_SEGMENT.
+  operator approval. On a frozen map the point is the free one on that circle with the shortest path (C23).
+  ``OPERATOR`` keeps DISPATCH_SUPPORT / MOVE_SEGMENT.
 
   After it arrives (COMPLETED, stop confirmed) it waits ``support_exit_wait_s`` and gets one RETURN_HOME
   to its exit (home_ref ``home/<robot_id>``, Q1-b·5A).
@@ -80,6 +81,9 @@ STOPPING_MOTION = frozenset({'STOPPING', 'STOP_UNCONFIRMED'})  # RobotStatus.mot
 # 2026-10-16, C9); untried frontiers go first.
 YIELD_REPEATS = 2  # step asides from one spot before TB-6 stays (작전 2026-10-16, C19: as FRONTIER_ATTEMPTS)
 FRONTIER_ATTEMPTS = 2
+# SPIN (C29): one whole turn in place per frontier_look_turns, within this time [제안: Nav2 turns at 1.0 rad/s, so
+# 2π takes about 6.3 s; 15 s leaves room for a slow start] (작전 2026-10-16)
+SPIN_TIME_ALLOWANCE_S = 15.0
 # A TB-6 goal this close to a TB-5 that never had a task is on TB-5's body and held (18회차 2026-10-16, C30, 작전:
 # two TurtleBot4 0.34 m wide plus a margin) [제안]. Only that, while TB-5 has no task and is not waiting to go.
 TB5_BODY_M = 0.45
@@ -254,6 +258,8 @@ def fill_execute_task_goal(goal, fields, *, coordinator_id):
     goal.target_estimate_revision = fields['target_revision'] or 0
     goal.search_area_ref = fields['search_area_ref'] or ''
     goal.home_ref = fields.get('home_ref') or ''  # RETURN_HOME: home/<robot_id>, the robot holds the pose
+    goal.spin_yaw_rad = float(fields.get('spin_yaw_rad', 0.0))  # SPIN only (C29); 0.0 for every other kind
+    goal.time_allowance_s = float(fields.get('time_allowance_s', 0.0))
     goal.lease_id = fields['lease_id']
     frame = goal.frame_ref
     frame.robot_id = fields['robot_id']
@@ -319,6 +325,64 @@ def approach_point(target_xy, support_xy, standoff_m):
     else:
         xy = (target_xy[0] + standoff_m * dx / distance, target_xy[1] + standoff_m * dy / distance)
     return xy, math.atan2(target_xy[1] - xy[1], target_xy[0] - xy[0])
+
+
+def approach_circle(target_xy, support_xy, standoff_m, spacing_m):
+    """Approach points ``standoff_m`` around the target for a SUPPORT farther away, each ((x, y), yaw facing the
+    target, direction from the target in degrees): approach_point's straight one first, then fixed mission-frame
+    directions no more than ``spacing_m`` apart along the circle (C23)."""
+    straight = approach_point(target_xy, support_xy, standoff_m)
+    points = [(*straight, math.degrees(math.atan2(straight[0][1] - target_xy[1],
+                                                  straight[0][0] - target_xy[0])) % 360.)]
+    n = max(4, math.ceil(2 * math.pi * standoff_m / spacing_m))
+    for k in range(n):
+        a = 2 * math.pi * k / n
+        points.append(((target_xy[0] + standoff_m * math.cos(a), target_xy[1] + standoff_m * math.sin(a)),
+                       math.atan2(-math.sin(a), -math.cos(a)), 360. * k / n))
+    return points
+
+
+def sees(fields, xy, target_xy, body_m):
+    """True when the segment from ``xy`` to the target crosses no occupied cell of the grid ``fields`` and stays on
+    it; cells within ``body_m`` of the target are its own body on TB-6's map and do not count (C23)."""
+    ox, oy, yaw = fields['origin']
+    res, width, height, data = fields['resolution'], fields['width'], fields['height'], fields['data']
+    c, s = math.cos(yaw), math.sin(yaw)
+    length = math.dist(xy, target_xy)
+    for k in range(math.ceil(length / (res / 4)) + 1):
+        t = min(1., k * (res / 4) / length) if length else 1.
+        x, y = xy[0] + t * (target_xy[0] - xy[0]), xy[1] + t * (target_xy[1] - xy[1])
+        if math.dist((x, y), target_xy) <= body_m:
+            break
+        ix = math.floor((c * (x - ox) + s * (y - oy)) / res)
+        iy = math.floor((-s * (x - ox) + c * (y - oy)) / res)
+        if not (0 <= ix < width and 0 <= iy < height) or data[iy * width + ix] > 0:
+            return False
+    return True
+
+
+def pick_approach(grid, target_xy, support_xy, standoff_m, clearance_m, mask=None):
+    """TB-5's approach point on the ``standoff_m`` circle around the target (C23; the coordinator and the operator
+    tool support_rescue.py use this one function): of approach_circle's points free within ``clearance_m``, that see
+    the target (``sees``, the target's own cells within ``clearance_m`` left out) and have a clear grid path from
+    TB-5, the one with the shortest path. ``grid`` has ``clear(x, y, radius)`` and the cells as ``fields`` (a test
+    double without cells is ranked by straight-line distance only). Returns (((x, y), yaw, direction) or None,
+    path_m or None, counts with checked / free / sight / reachable, the straight direction)."""
+    circle = approach_circle(target_xy, support_xy, standoff_m, clearance_m)
+    free = [c for c in circle if grid.clear(float(c[0][0]), float(c[0][1]), clearance_m) is True]
+    fields = getattr(grid, 'fields', None)
+    seen = free if fields is None else [c for c in free if sees(fields, c[0], target_xy, clearance_m)]
+    counts = dict(checked=len(circle), free=len(free), sight=len(seen), reachable=len(seen))
+    if fields is None:
+        best = min(range(len(seen)), key=lambda i: (math.dist(seen[i][0], support_xy), i), default=None)
+        return (None if best is None else seen[best]), None, counts, circle[0][2]
+    lengths = path_lengths(**fields, radius=clearance_m, start=support_xy, goals=[c[0] for c in seen], mask=mask)
+    reachable = [(length, i) for i, length in enumerate(lengths) if length is not None]
+    counts['reachable'] = len(reachable)
+    if not reachable:
+        return None, None, counts, circle[0][2]
+    length, i = min(reachable)
+    return seen[i], length, counts, circle[0][2]
 
 
 def route_id(segment_goals):
@@ -599,6 +663,8 @@ class CoordinatorCore:
         # Refused before moving: approval command_id / recheck link_id -> hold-until ns (None until the next
         # tick sets it). The same approval or recheck goes again as a new task after admission_timeout_ns.
         self.refused = {}
+        self.approach_mask = None      # (frozen grid, clear_mask) for the approach point's path lengths (C23)
+        self.approach_note_key = None  # the last approach pick logged
 
     # -- inputs --------------------------------------------------------------
     def on_site_event(self, msg):
@@ -899,20 +965,53 @@ class CoordinatorCore:
                           f'goal=({x:.2f}, {y:.2f}, {yaw:.2f})')
 
     def _look(self, origin, k, now_ns):
-        """The k-th turn in place at a frontier's goal: the same spot, its yaw turned k x 90 degrees (camera sweep
-        option 1, 재범 decision 2026-10-16: TB-6's camera sees round it at each frontier, not only ahead)."""
-        x, y = origin['site_xy']
-        yaw = math.remainder(origin['yaw'] + k * math.pi / 2, 2 * math.pi)
+        """The k-th whole turn in place at a frontier's goal (camera sweep option 1, 재범 decision 2026-10-16: TB-6's
+        camera sees round it at each frontier, not only ahead). One SPIN task, sent by _issue_spin (C29: four
+        90-degree goals were aborted by Nav2's progress checker, 6-22 s each in 18회차)."""
         session, rev, transform = self.scout_basis()
         site_id = str(uuid.uuid5(FRONTIER_NAMESPACE, f'{session}/look/{self.look_count}'))
         self.look_count += 1
-        self.search.policy = replace(self.search.policy, areas=(
-            MissionSite(site_id, (x, y), FRONTIER_BASIS, session, rev, transform, entry_yaw=yaw),))
-        self.frontier = dict(site_id=site_id, goal=origin['goal'], centroid=origin['centroid'], site_xy=(x, y),
-                             cut=False, path_m=0.0, yaw=yaw, look=(origin, k))
-        self.frontier_hold_until = now_ns + self.frontier_issue_delay_ns
-        self.notes.append(f'FRONTIER_LOOK_SENT {site_id} turn {k}/{self.frontier_look_turns} at {origin["site_id"]} '
-                          f'goal=({x:.2f}, {y:.2f}, {yaw:.2f})')
+        self.search.policy = replace(self.search.policy, areas=())
+        self.frontier = dict(site_id=site_id, goal=origin['goal'], centroid=origin['centroid'],
+                             site_xy=origin['site_xy'], cut=False, path_m=0.0, yaw=origin['yaw'], look=(origin, k),
+                             spin=True)
+        x, y = origin['site_xy']
+        self.notes.append(f'FRONTIER_LOOK_SPIN {site_id} turn {k}/{self.frontier_look_turns} at {origin["site_id"]} '
+                          f'({x:.2f}, {y:.2f})')
+
+    def _issue_spin(self, now_ns):
+        """The pending turn in place goes as one SPIN (spin_yaw_rad 2π, SPIN_TIME_ALLOWANCE_S) once TB-6 is free.
+        Nothing to read in ~/task_inputs, so no frontier_issue_delay_ns."""
+        frontier, scout = self.frontier, self.roles['SCOUT']
+        if (frontier is None or not frontier.get('spin') or self.mission.mode != 'DISASTER' or self.target_geo
+                or self.search.assignment(scout) is not None or self._held_after_refusal('SCOUT_SEARCH', now_ns)):
+            return None
+        boot = self._free('SCOUT', now_ns)
+        if boot is None:
+            self.issue_block = 'SCOUT_NOT_READY'
+            return None
+        if not self._traffic_scout(frontier['site_xy'], now_ns):
+            return None
+        decision = self.search.reserve_goal_task(scout, robot_boot_id=boot, kind='SPIN', target_id=self.new_id(),
+                                                 target_revision=0, goal=None, now_ns=now_ns)
+        if decision.action != 'RESERVED':
+            return None
+        fields = decision.task_fields | dict(route=None, approval=None, spin_yaw_rad=2 * math.pi,
+                                             time_allowance_s=SPIN_TIME_ALLOWANCE_S)
+        self._moving('SCOUT', fields['task_id'], frontier['site_xy'])
+        self._send(fields)
+        return fields['task_id']
+
+    def _cancel_spin_for_doll(self):
+        """A doll report stops the turn in progress (C29): the freeze waits for TB-6 to stand."""
+        frontier = self.frontier
+        current = self.search.assignment(self.roles['SCOUT'])
+        if (not self.target_geo or frontier is None or not frontier.get('spin') or frontier.get('canceled')
+                or current is None or self.search.kind_of(current[1]) != 'SPIN'):
+            return
+        frontier['canceled'] = True
+        self.cancels.append(current[1].task_id)
+        self.notes.append(f'FRONTIER_LOOK_CANCELED {current[1].task_id}: a doll was reported')
 
     def _look_done(self, origin, turned, why):
         """The turning at ``origin`` ended: the frontier counts as reached (its goal was COMPLETED before)."""
@@ -1449,7 +1548,7 @@ class CoordinatorCore:
                 done = 'TRAFFIC_YIELD_DONE' if self.frontier.get('step_aside') else 'FRONTIER_STOPPED_FOR_TB5'
                 self.notes.append(f'{done} {item.target_id} outcome={result.outcome}')
                 if self.frontier.get('look'):
-                    self.frontier_look = self.frontier['look']  # the same turn again once TB-5 is past
+                    self.frontier_look = self.frontier['look']  # the turn in place once TB-6 stepped aside
                 self.frontier = None
                 self.search.policy = replace(self.search.policy, areas=())
             elif result.terminal_reason in NOT_STARTED_REASONS:
@@ -1457,25 +1556,8 @@ class CoordinatorCore:
                 self.scout_not_started = result.terminal_reason
                 self.notes.append(f'FRONTIER_NOT_STARTED {item.target_id} outcome={result.outcome} '
                                   f'reason={result.terminal_reason}')
-                if self.frontier.get('look'):
-                    self.frontier_look = self.frontier['look']  # the same turn again
                 self.frontier = None
                 self.search.policy = replace(self.search.policy, areas=())
-            elif self.frontier.get('look'):
-                # a turn in place: a failed one ends the turning and counts nothing (the frontier was reached); a
-                # doll report sends no more, the turn in progress has finished
-                (origin, k), turns = self.frontier['look'], self.frontier_look_turns
-                self.notes.append(f'FRONTIER_LOOK {k}/{turns} {item.target_id} outcome={result.outcome} '
-                                  f'reason={result.terminal_reason or "-"}')
-                if result.outcome != 'COMPLETED':
-                    self._look_done(origin, k - 1, f'turn {k} {result.outcome}')
-                elif self.target_geo:
-                    self._look_done(origin, k, 'a doll was reported')
-                elif k >= turns:
-                    self._look_done(origin, k, 'round')
-                else:
-                    self.frontier_look, self.frontier = (origin, k + 1), None
-                    self.search.policy = replace(self.search.policy, areas=())
             else:
                 self.notes.append(f'FRONTIER_DONE {item.target_id} outcome={result.outcome} '
                                   f'reason={result.terminal_reason or "-"}' + self._frontier_left(result.outcome))
@@ -1486,6 +1568,21 @@ class CoordinatorCore:
                     self.search.policy = replace(self.search.policy, areas=())
                 else:
                     self._frontier_done(result.outcome == 'COMPLETED')
+        if self.search.kind_of(item) == 'SPIN' and self.frontier and self.frontier.get('spin'):
+            # a whole turn in place (C29): a failed one is not sent again, the frontier counts as reached
+            (origin, k), turns = self.frontier['look'], self.frontier_look_turns
+            self.notes.append(f'FRONTIER_LOOK {k}/{turns} {task_id} outcome={result.outcome} '
+                              f'reason={result.terminal_reason or "-"}')
+            if self.target_geo:
+                self._look_done(origin, k if result.outcome == 'COMPLETED' else k - 1, 'a doll was reported')
+            elif stopped_for_tb5 or result.terminal_reason in NOT_STARTED_REASONS:
+                self.frontier_look, self.frontier = (origin, k), None  # the same turn again
+            elif result.outcome != 'COMPLETED':
+                self._look_done(origin, k - 1, f'spin {k} {result.outcome}')
+            elif k >= turns:
+                self._look_done(origin, k, 'round')
+            else:
+                self.frontier_look, self.frontier = (origin, k + 1), None
         if (self.search_mode == 'PATROL' and self.search.kind_of(item) == 'SEARCH_AREA'
                 and result.outcome != 'COMPLETED'):
             self.search.completed_areas.add(item.target_id)  # passed: the patrol goes on to the next point
@@ -1767,6 +1864,7 @@ class CoordinatorCore:
             self.notes.append('SEARCH_AUTO_STARTED on DISASTER')
         # Order matters: an open recheck takes a free SCOUT before a new search area does.
         # NORMAL needs no check here: no approval or recheck exists and mission.plan gates the search.
+        self._cancel_spin_for_doll()
         self._freeze_tick(now_ns)
         self._issue_approach(now_ns)
         self._issue_support_exit(now_ns)
@@ -1775,6 +1873,7 @@ class CoordinatorCore:
         self._issue_rechecks(now_ns)
         self._patrol_tick()
         self._frontier_tick(now_ns)
+        self._issue_spin(now_ns)
         self._issue_search(now_ns)
         for role in ('SUPPORT', 'SCOUT'):  # logged when a hold starts, changes or ends (not every tick)
             if self.traffic_hold.get(role) != held_before.get(role):
@@ -2218,7 +2317,9 @@ class CoordinatorCore:
         self.yield_count += 1
         self.search.policy = replace(self.search.policy, areas=(
             MissionSite(site_id, (x, y), FRONTIER_BASIS, session, rev, transform, entry_yaw=yaw),))
-        self.frontier = dict(site_id=site_id, goal=(x, y), centroid=(x, y), site_xy=(x, y), step_aside=reason)
+        look = (self.frontier or {}).get('look')  # a pending turn in place goes once TB-6 stepped aside
+        self.frontier = dict(site_id=site_id, goal=(x, y), centroid=(x, y), site_xy=(x, y), step_aside=reason,
+                             **({'look': look} if look else {}))
         self.frontier_hold_until = now_ns + self.frontier_issue_delay_ns
         self.notes.append(f'TRAFFIC_YIELD {site_id} from=({scout_xy[0]:.2f}, {scout_xy[1]:.2f}) '
                           f'to=({x:.2f}, {y:.2f}, {yaw:.2f}) path_m={length:.2f} why={reason}')
@@ -2341,11 +2442,8 @@ class CoordinatorCore:
         support_xy = self._support_xy(now_ns)
         if support_xy is None:
             return None
-        point = approach_point(self.target_geo[target_id][1], support_xy, self.approach_standoff_m)
+        point = self._approach_goal(target_id, support_xy)
         if point is None:
-            self.issue_block = 'SUPPORT_AT_TARGET'
-            return None
-        if not self._free_cell(point[0], 'SUPPORT_APPROACH_NOT_FREE'):
             return None
         if not self._traffic_support(point[0], now_ns):
             return None
@@ -2372,6 +2470,46 @@ class CoordinatorCore:
         self._moving('SUPPORT', fields['task_id'], point[0])
         self._send(fields)
         return fields['task_id']
+
+    def _approach_goal(self, target_id, support_xy):
+        """((x, y), yaw) of TB-5's approach, or None with the reason. Within the standoff TB-5 stays and turns; in
+        SAVED_MAP it is the straight point (approach_point). On the frozen map it is pick_approach's point: on the
+        approach_standoff_m circle, free within freeze_clearance_m, seeing the doll, with the shortest clear grid
+        path from TB-5 (15회차 C23: a straight point in a box; LOQ on #466: not a point beyond a wall). None:
+        SUPPORT_APPROACH_NOT_FREE. The pick is logged when it changes."""
+        doll = self.target_geo[target_id][1]
+        point = approach_point(doll, support_xy, self.approach_standoff_m)
+        if point is None:
+            self.issue_block = 'SUPPORT_AT_TARGET'
+            return None
+        if (self.map_mode != 'SLAM_FREEZE' or self.frozen_grid is None
+                or math.dist(doll, support_xy) <= self.approach_standoff_m):
+            return point if self._free_cell(point[0], 'SUPPORT_APPROACH_NOT_FREE') else None
+        grid, radius = self.frozen_grid, self.freeze_clearance_m
+        fields, mask = getattr(grid, 'fields', None), None
+        if fields is not None:
+            if self.approach_mask is None or self.approach_mask[0] is not grid:
+                self.approach_mask = (grid, clear_mask(**fields, radius=radius))
+            mask = self.approach_mask[1]
+        chosen, length, n, straight = pick_approach(grid, doll, support_xy, self.approach_standoff_m, radius, mask)
+        counts = f'checked={n["checked"]} free={n["free"]} sight={n["sight"]} reachable={n["reachable"]}'
+        if chosen is None:
+            self._approach_note((target_id, 'NONE', counts), (
+                f'APPROACH_POINT_NONE target={target_id} {counts}: no point {self.approach_standoff_m} m around the '
+                f'doll is free for {radius} m, sees it and has a path from TB-5 (straight {straight:.0f}°)'))
+            self.issue_block = 'SUPPORT_APPROACH_NOT_FREE'
+            return None
+        xy, yaw, direction = chosen
+        path = '-' if length is None else f'{length:.2f}'
+        self._approach_note((target_id, round(direction, 1) if abs(direction - straight) > 1e-9 else 'STRAIGHT'), (
+            f'APPROACH_POINT_PICKED target={target_id} dir={direction:.0f}° (straight {straight:.0f}°) '
+            f'xy=({xy[0]:.2f}, {xy[1]:.2f}) path_m={path} {counts}'))
+        return xy, yaw
+
+    def _approach_note(self, key, line):
+        if key != self.approach_note_key:
+            self.approach_note_key = key
+            self.notes.append(line)
 
     def _held_after_refusal(self, key, now_ns):
         """True while a refused approval/recheck waits admission_timeout_ns before it is issued again."""
@@ -2478,7 +2616,8 @@ class CoordinatorCore:
             return  # TB-6 stands for the doll's freeze (Q-29 ⑦); only FRONTIER explores on after it (OPS-154)
         if self.patrol_exhausted:
             return
-        if self.search_mode == 'FRONTIER' and (self.frontier is None or now_ns < self.frontier_hold_until):
+        if self.search_mode == 'FRONTIER' and (self.frontier is None or self.frontier.get('spin')
+                                               or now_ns < self.frontier_hold_until):
             return  # the destination is in ~/task_inputs; the task waits until the robot has read it
         if self._held_after_refusal('SCOUT_SEARCH', now_ns):
             return
